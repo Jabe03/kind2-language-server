@@ -41,6 +41,68 @@ npm run start
 
 Setting the variable to `*` will allow all origins: `export KIND2_ALLOWED_ORIGINS="*"`
 
+By default, the gateway logs connection events and errors, but not individual LSP messages. To also log each message for debugging, set `KIND2_GATEWAY_VERBOSE=true`:
+
+```terminal
+export KIND2_GATEWAY_VERBOSE=true
+npm run start
+```
+
+The gateway listens on port 3001. To use another port, for example to run two versions of the gateway side by side, set `KIND2_GATEWAY_PORT`:
+
+```terminal
+export KIND2_GATEWAY_PORT=3002
+npm run start
+```
+
+## Protocol versions
+
+Published versions of the Kind 2 web extension keep connecting to the same server after it's updated, so the server must keep working with them. The extension and the server check that they're compatible using a protocol version number.
+
+The protocol covers the `kind2/*` requests and notifications in both directions, their parameters and results, and the `kind2` settings that the server reads.
+
+### How the check works
+
+- The extension sends its protocol version as `kind2ProtocolVersion` in the `initializationOptions` of its `initialize` request. An extension that sends no version is treated as version 1.
+- The server accepts versions from `MIN_PROTOCOL_VERSION` to `PROTOCOL_VERSION`, both set in `Kind2LanguageServer.java`. It rejects any other version with an error telling the user what to do.
+- The server reports its `PROTOCOL_VERSION` as `kind2ProtocolVersion` in the `experimental` field of its capabilities.
+- A rejected extension is expected to stop, as VS Code's language client does. The server doesn't enforce this. The check isn't a security measure, because any client can claim a supported version.
+
+### Making a compatible change
+
+A compatible change adds to the protocol without breaking older extensions. Examples are a new request, a new optional field, or a new setting.
+
+1. Make the server work without the addition, because older extensions don't send it. For example, a new setting needs a default value in the server.
+2. Increase `PROTOCOL_VERSION` in the server and `KIND2_PROTOCOL_VERSION` in the extension's `src/protocol.ts`, keeping `MIN_PROTOCOL_VERSION` the same.
+3. Deploy the server before publishing the extension. Until then, the new extension is rejected by the old server.
+
+### Making a breaking change
+
+A breaking change is anything older extensions can't handle, such as renaming or removing a request, or changing a field's type.
+
+1. Deploy the new server at a new URL, such as `/app/lsp/v2`, alongside the current one. Run its gateway on another port with `KIND2_GATEWAY_PORT`.
+2. On the new server, raise `MIN_PROTOCOL_VERSION` to its new `PROTOCOL_VERSION`.
+3. Point the extension's default URL at the new address, and increase its `KIND2_PROTOCOL_VERSION` to match.
+4. Keep the old server running until few users remain on older extensions, then retire it.
+
+### Retiring an old server
+
+Don't remove a retired server's URL. Point it at the newest server instead. If the URL doesn't reach a server, older extensions can't connect, and users see a connection error rather than a request to update. The newest server rejects their protocol version, because its `MIN_PROTOCOL_VERSION` is above every version the old URL served, so users see "Please update the extension" instead.
+
+For example, to retire `/app/lsp/v1` once the newest gateway runs on port 3002, point both URLs at that gateway in nginx:
+
+```nginx
+# Retired: v1 extensions are asked to update by the v2 server
+location = /app/lsp/v1 {
+    proxy_pass http://127.0.0.1:3002/lsp;
+}
+location = /app/lsp/v2 {
+    proxy_pass http://127.0.0.1:3002/lsp;
+}
+```
+
+Each block also needs the same WebSocket and timeout settings as the others. Each rejected connection still briefly starts a Java server, because the gateway starts one before the extension's `initialize` request arrives.
+
 ## Safe mode
 
 When the language server is exposed to untrusted clients, enable safe mode so the server does not trust executable paths from the editor extension.
@@ -61,6 +123,18 @@ In safe mode, the server ignores client-provided Kind 2 and solver binary paths.
 - `KIND2_YICES2_BIN`
 
 The gateway will look for only `./src/web/z3` and `./src/web/kind2` automatically. So an alternative to setting the `KIND2_PATH` and `KIND2_*_BIN` is to include `kind2` and `z3` at `./src/web/`. If `KIND2_PATH` or `KIND2_Z3_BIN` are set, then those will be the paths used instead.
+
+### Docker image
+
+Safe mode runs Kind 2 in a Docker image named `kind2-safe:latest`, which you must build before starting the server. The Dockerfile and build script are in the [kind2-java-api](https://github.com/kind2-mc/kind2-java-api) repository:
+
+```terminal
+git clone https://github.com/kind2-mc/kind2-java-api.git
+cd kind2-java-api
+./build-docker.sh
+```
+
+The image doesn't include Kind 2 or any solvers. They are mounted read-only from the paths configured on the server, so each binary must be able to run inside the image. A dynamically linked binary that works on the host can still fail in the container if the image lacks the libraries it needs.
 
 ### Safe mode resource limits
 

@@ -4,10 +4,13 @@ const { spawn } = require('node:child_process');
 const { WebSocketServer, WebSocket } = require('ws');
 const fs = require('node:fs');
 
-const WEBSOCKET_PORT = 3001;
+const WEBSOCKET_PORT = parsePort(
+  pickEnvValue(process.env.KIND2_GATEWAY_PORT, '3001')
+);
 const WEBSOCKET_HOST = '127.0.0.1';
 const WEBSOCKET_PATH = '/lsp';
 const GATEWAY_DIR = __dirname;
+const VERBOSE = process.env.KIND2_GATEWAY_VERBOSE === 'true';
 const KIND2_PATH = toAbsolutePath(
   pickEnvValue(
     process.env.KIND2_PATH,
@@ -118,6 +121,21 @@ function pickEnvValue(...values) {
   return undefined;
 }
 
+function parsePort(value) {
+  const trimmed = value.trim();
+  const port = Number(trimmed);
+
+  if (!/^\d+$/.test(trimmed) || port < 1 || port > 65535) {
+    console.error(
+      'KIND2_GATEWAY_PORT must be a port number from 1 to 65535, ' +
+      `but was: ${value}`
+    );
+    process.exit(1);
+  }
+
+  return port;
+}
+
 function toAbsolutePath(pathValue) {
   if (typeof pathValue !== 'string') {
     return pathValue;
@@ -172,13 +190,17 @@ webSocketServer.on('connection', webSocket => {
   webSocket.on('message', data => {
     const json = data.toString('utf8');
 
-    console.log(
-      'Browser -> gateway:',
-      summarizeMessage(json)
-    );
+    if (VERBOSE) {
+      console.log(
+        'Browser -> gateway:',
+        summarizeMessage(json)
+      );
+    }
 
     if (javaSocket === undefined) {
-      console.log('Queueing message until Java connects');
+      if (VERBOSE) {
+        console.log('Queueing message until Java connects');
+      }
       pendingBrowserMessages.push(json);
       return;
     }
@@ -199,10 +221,12 @@ webSocketServer.on('connection', webSocket => {
     connectJavaToBrowser(webSocket, javaSocket);
 
     for (const json of pendingBrowserMessages) {
-      console.log(
-        'Forwarding queued message:',
-        summarizeMessage(json)
-      );
+      if (VERBOSE) {
+        console.log(
+          'Forwarding queued message:',
+          summarizeMessage(json)
+        );
+      }
 
       writeLspMessage(javaSocket, json);
     }
@@ -310,9 +334,11 @@ function connectJavaToBrowser(
   let javaOutputBuffer = Buffer.alloc(0);
 
   javaSocket.on('data', chunk => {
-    console.log(
-      `Received ${chunk.length} raw bytes from Java`
-    );
+    if (VERBOSE) {
+      console.log(
+        `Received ${chunk.length} raw bytes from Java`
+      );
+    }
 
     javaOutputBuffer = Buffer.concat([
       javaOutputBuffer,
@@ -323,10 +349,12 @@ function connectJavaToBrowser(
       javaOutputBuffer = extractLspMessages(
         javaOutputBuffer,
         json => {
-          console.log(
-            'Java -> Browser:',
-            summarizeMessage(json)
-          );
+          if (VERBOSE) {
+            console.log(
+              'Java -> Browser:',
+              summarizeMessage(json)
+            );
+          }
 
           if (
             webSocket.readyState === WebSocket.OPEN
