@@ -120,7 +120,7 @@ public class Kind2LanguageServer
 
   // The least time between parses of an edited document, and how long a burst
   // of edits must pause before its final text is parsed.
-  private static final long PARSE_DEBOUNCE_MS = 300;
+  private static final long PARSE_THROTTLE_MS = 300;
   // How long a request that reads parse results waits for the latest parse.
   private static final long PARSE_WAIT_SECONDS = 5;
   // The same, in safe mode, where each parse also starts a container.
@@ -166,7 +166,7 @@ public class Kind2LanguageServer
      */
     final CompletableFuture<Void> settled = new CompletableFuture<>();
     /**
-     * The debounce timer that will parse this version, if any. Set and
+     * The throttle timer that will parse this version, if any. Set and
      * cancelled in order on the thread that reads client messages.
      */
     volatile ScheduledFuture<?> pendingParse;
@@ -178,7 +178,7 @@ public class Kind2LanguageServer
       ScheduledFuture<?> pending = pendingParse;
       return (pending != null && !pending.isDone())
           || (parseStarted != 0 && System.nanoTime() - parseStarted
-              < TimeUnit.MILLISECONDS.toNanos(PARSE_DEBOUNCE_MS));
+              < TimeUnit.MILLISECONDS.toNanos(PARSE_THROTTLE_MS));
     }
 
     void cancelPendingParse() {
@@ -574,7 +574,7 @@ public class Kind2LanguageServer
   }
 
   /**
-   * Parses a version of a document once it has gone {@link #PARSE_DEBOUNCE_MS}
+   * Parses a version of a document once it has gone {@link #PARSE_THROTTLE_MS}
    * without edits (unless the client only wants parses on save). A newer edit
    * cancels this parse before it starts.
    */
@@ -584,7 +584,7 @@ public class Kind2LanguageServer
     try {
       version.pendingParse = parseScheduler.schedule(
           () -> startParse(uri, version, text, ParseTrigger.EDIT),
-          PARSE_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
+          PARSE_THROTTLE_MS, TimeUnit.MILLISECONDS);
     } catch (RejectedExecutionException e) {
       // The server has been shut down, so there is nothing to parse for.
       version.settled.complete(null);
