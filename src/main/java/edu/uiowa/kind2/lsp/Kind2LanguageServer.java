@@ -118,7 +118,8 @@ public class Kind2LanguageServer
   private static final String SAFE_MODE_MEMORY_USAGE_ENV_VAR = "KIND2_SAFE_MODE_MEMORY";
   private static final String SAFE_MODE_ENV_SWAP_USAGE_ENV_VAR = "KIND2_SAFE_MODE_SWAP";
 
-  // How long a document must go without edits before it is re-parsed.
+  // The least time between parses of an edited document, and how long a burst
+  // of edits must pause before its final text is parsed.
   private static final long PARSE_DEBOUNCE_MS = 300;
   // How long a request that reads parse results waits for the latest parse.
   private static final long PARSE_WAIT_SECONDS = 5;
@@ -169,6 +170,16 @@ public class Kind2LanguageServer
      * cancelled in order on the thread that reads client messages.
      */
     volatile ScheduledFuture<?> pendingParse;
+    /** When a parse of this version started ({@link System#nanoTime()}), or 0. */
+    volatile long parseStarted;
+
+    /** Whether a parse of this version is waiting or started recently. */
+    boolean parsedRecently() {
+      ScheduledFuture<?> pending = pendingParse;
+      return (pending != null && !pending.isDone())
+          || (parseStarted != 0 && System.nanoTime() - parseStarted
+              < TimeUnit.MILLISECONDS.toNanos(PARSE_DEBOUNCE_MS));
+    }
 
     void cancelPendingParse() {
       ScheduledFuture<?> pending = pendingParse;
@@ -517,6 +528,9 @@ public class Kind2LanguageServer
    */
   private void startParse(String uri, DocumentVersion version, String text,
       ParseTrigger trigger) {
+    if (trigger != ParseTrigger.SAVE) {
+      version.parseStarted = System.nanoTime();
+    }
     try {
       CompletableFuture.runAsync(() -> {
         // Asking the client for its setting blocks, so do it here, on a parse
@@ -1751,8 +1765,16 @@ private MCSCategory stringToMCSCategory(String cat){
         String text = params.getContentChanges().get(0).getText();
         openDocuments.replace(uri, text);
         analysisResults.put(uri, new ConcurrentHashMap<>());
-        // Wait for a pause in typing, and stop any parse of an older version.
-        scheduleParse(uri, newDocumentVersion(uri), text);
+        // Parse at once after a quiet spell, else wait for a pause in typing.
+        // Check before the new version cancels the older one's pending parse.
+        DocumentVersion previous = documentVersions.get(uri);
+        boolean wait = previous != null && previous.parsedRecently();
+        DocumentVersion version = newDocumentVersion(uri);
+        if (wait) {
+          scheduleParse(uri, version, text);
+        } else {
+          startParse(uri, version, text, ParseTrigger.EDIT);
+        }
       }
 
       @Override
