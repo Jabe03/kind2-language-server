@@ -523,8 +523,11 @@ public class Kind2LanguageServer
   /**
    * Same as {@link #startParse(String, DocumentVersion, String)}, but nothing is
    * parsed if {@code trigger} doesn't call for a parse under the client's
-   * {@code kind2.parse_on_save} setting. The version is settled either way, so
-   * requests that wait for a parse are not held up by one that is skipped.
+   * {@code kind2.parse_on_save} setting. An open or edit parse settles the
+   * version either way, so requests that wait for a parse are not held up by
+   * one that is skipped. A save parse never settles it: the version's own open
+   * or edit parse does, and a save that skipped or finished first would let
+   * requests read results older than the text.
    */
   private void startParse(String uri, DocumentVersion version, String text,
       ParseTrigger trigger) {
@@ -547,7 +550,11 @@ public class Kind2LanguageServer
           client.showMessage(getFatalErrorMessage(ex));
           return null;
       })
-      .whenComplete((ignored, ex) -> version.settled.complete(null));
+      .whenComplete((ignored, ex) -> {
+        if (trigger != ParseTrigger.SAVE) {
+          version.settled.complete(null);
+        }
+      });
     } catch (RejectedExecutionException e) {
       // The server has been shut down, so there is nothing to parse for.
       version.settled.complete(null);
