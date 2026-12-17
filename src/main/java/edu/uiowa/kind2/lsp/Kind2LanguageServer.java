@@ -608,14 +608,6 @@ public class Kind2LanguageServer
       return true;
     }
 
-    // A cancelled run returns normally with partial results, so check again.
-    if (!isLatestVersion(uri, version)) {
-      client.logMessage(new MessageParams(MessageType.Info,
-          "parsing cancelled: the document has changed."));
-      return false;
-    }
-    parseResults.put(uri, result);
-
     List<Diagnostic> diagnostics = new ArrayList<>();
 
     for (Log log : result.getAllKind2Logs()) {
