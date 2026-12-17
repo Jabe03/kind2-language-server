@@ -13,14 +13,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
@@ -174,7 +174,7 @@ public class Kind2LanguageServer
     volatile long parseStarted;
 
     /** Whether a parse of this version is waiting or started recently. */
-    boolean parsedRecently() {
+    boolean parsePendingOrRecent() {
       ScheduledFuture<?> pending = pendingParse;
       return (pending != null && !pending.isDone())
           || (parseStarted != 0 && System.nanoTime() - parseStarted
@@ -574,8 +574,8 @@ public class Kind2LanguageServer
           .get().get(0);
       JsonElement value = configs.get("parse_on_save");
       return value != null && !value.isJsonNull() && value.getAsBoolean();
-    } catch (InterruptedException | ExecutionException | ClassCastException
-        | IllegalStateException | UnsupportedOperationException e) {
+    } catch (InterruptedException | ExecutionException | RuntimeException e) {
+      // RuntimeException covers a missing or malformed kind2 section.
       return false;
     }
   }
@@ -1774,7 +1774,7 @@ private MCSCategory stringToMCSCategory(String cat){
         // Parse at once after a quiet spell, else wait for a pause in typing.
         // Check before the new version cancels the older one's pending parse.
         DocumentVersion previous = documentVersions.get(uri);
-        boolean wait = previous != null && previous.parsedRecently();
+        boolean wait = previous != null && previous.parsePendingOrRecent();
         DocumentVersion version = newDocumentVersion(uri);
         if (wait) {
           scheduleParse(uri, version, text);
