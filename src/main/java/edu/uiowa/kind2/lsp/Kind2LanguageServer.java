@@ -166,6 +166,12 @@ public class Kind2LanguageServer
      */
     final CompletableFuture<Void> settled = new CompletableFuture<>();
     /**
+     * Completes once the latest save's parse of this version has run or been
+     * skipped, or once it never will (as for {@link #settled}). Complete until
+     * the version is saved. Replaced on the thread that reads client messages.
+     */
+    volatile CompletableFuture<Void> saved = CompletableFuture.completedFuture(null);
+    /**
      * The throttle timer that will parse this version, if any. Set and
      * cancelled in order on the thread that reads client messages.
      */
@@ -186,6 +192,12 @@ public class Kind2LanguageServer
       if (pending != null) {
         pending.cancel(false);
       }
+    }
+
+    /** Ends every wait on this version, which will never be parsed now. */
+    void release() {
+      settled.complete(null);
+      saved.complete(null);
     }
   }
 
@@ -429,7 +441,7 @@ public class Kind2LanguageServer
     DocumentVersion previous = documentVersions.put(uri, version);
     if (previous != null) {
       previous.cancelPendingParse();
-      previous.settled.complete(null);
+      previous.release();
     }
     return version;
   }
@@ -443,7 +455,7 @@ public class Kind2LanguageServer
       DocumentVersion previous = documentVersions.remove(uri);
       if (previous != null) {
         previous.cancelPendingParse();
-        previous.settled.complete(null);
+        previous.release();
       }
       parseResults.remove(uri);
       client.publishDiagnostics(
@@ -495,11 +507,13 @@ public class Kind2LanguageServer
     if (latest == null) {
       return CompletableFuture.completedFuture(null);
     }
-    // If a newer version took over meanwhile, wait for that one instead.
-    return latest.settled.thenCompose(ignored ->
-        documentVersions.get(uri) == latest
-            ? CompletableFuture.completedFuture(null)
-            : latestVersionParsed(uri));
+    // Wait for the version's open or edit parse and for its latest save's
+    // parse. If a newer version took over meanwhile, wait for that one instead.
+    return CompletableFuture.allOf(latest.settled, latest.saved)
+        .thenCompose(ignored ->
+            documentVersions.get(uri) == latest
+                ? CompletableFuture.completedFuture(null)
+                : latestVersionParsed(uri));
   }
 
   /** What led to a parse, which decides whether {@code kind2.parse_on_save} skips it. */
@@ -523,17 +537,19 @@ public class Kind2LanguageServer
   /**
    * Same as {@link #startParse(String, DocumentVersion, String)}, but nothing is
    * parsed if {@code trigger} doesn't call for a parse under the client's
-   * {@code kind2.parse_on_save} setting. An open or edit parse settles the
-   * version either way, so requests that wait for a parse are not held up by
-   * one that is skipped. A save parse never settles it: the version's own open
-   * or edit parse does, and a save that skipped or finished first would let
-   * requests read results older than the text.
+   * {@code kind2.parse_on_save} setting. Either way, an open or edit parse
+   * completes the version's {@code settled} and a save parse its
+   * {@code saved}, so requests that wait for a parse are not held up by one
+   * that is skipped. Each releases only its own wait: a skipped edit must not
+   * end the wait for a save's parse, nor a skipped save the wait for an edit's.
    */
   private void startParse(String uri, DocumentVersion version, String text,
       ParseTrigger trigger) {
     if (trigger != ParseTrigger.SAVE) {
       version.parseStarted = System.nanoTime();
     }
+    CompletableFuture<Void> done =
+        trigger == ParseTrigger.SAVE ? version.saved : version.settled;
     try {
       CompletableFuture.runAsync(() -> {
         // Asking the client for its setting blocks, so do it here, on a parse
@@ -550,14 +566,10 @@ public class Kind2LanguageServer
           client.showMessage(getFatalErrorMessage(ex));
           return null;
       })
-      .whenComplete((ignored, ex) -> {
-        if (trigger != ParseTrigger.SAVE) {
-          version.settled.complete(null);
-        }
-      });
+      .whenComplete((ignored, ex) -> done.complete(null));
     } catch (RejectedExecutionException e) {
       // The server has been shut down, so there is nothing to parse for.
-      version.settled.complete(null);
+      done.complete(null);
     }
   }
 
@@ -1714,7 +1726,7 @@ private MCSCategory stringToMCSCategory(String cat){
       parseExecutor.shutdown();
       parseScheduler.shutdownNow();
       // Pending parses will never run, so don't keep requests waiting on them.
-      documentVersions.values().forEach(version -> version.settled.complete(null));
+      documentVersions.values().forEach(DocumentVersion::release);
       // Waits for every parse the executor accepted, including one handed to
       // it just before shutdown. After the timeout, shut down anyway.
       try {
@@ -1809,6 +1821,9 @@ private MCSCategory stringToMCSCategory(String cat){
         // than making a new one: a new version would cancel the pending parse
         // of an edit, which parse on save would then never redo. An edit made
         // after the save still makes this parse out of date.
+        // Requests wait for this parse too: with parse on save, the version's
+        // skipped edit parse has already settled it.
+        version.saved = new CompletableFuture<>();
         startParse(uri, version, text, ParseTrigger.SAVE);
       }
 
