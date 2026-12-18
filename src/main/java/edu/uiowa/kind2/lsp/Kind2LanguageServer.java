@@ -30,6 +30,7 @@ import org.eclipse.lsp4j.ConfigurationParams;
 import org.eclipse.lsp4j.DefinitionParams;
 import org.eclipse.lsp4j.Diagnostic;
 import org.eclipse.lsp4j.DiagnosticSeverity;
+import org.eclipse.lsp4j.DidChangeConfigurationCapabilities;
 import org.eclipse.lsp4j.DidChangeConfigurationParams;
 import org.eclipse.lsp4j.DidChangeTextDocumentParams;
 import org.eclipse.lsp4j.DidChangeWatchedFilesParams;
@@ -50,6 +51,8 @@ import org.eclipse.lsp4j.MessageType;
 import org.eclipse.lsp4j.Position;
 import org.eclipse.lsp4j.PublishDiagnosticsParams;
 import org.eclipse.lsp4j.Range;
+import org.eclipse.lsp4j.Registration;
+import org.eclipse.lsp4j.RegistrationParams;
 import org.eclipse.lsp4j.SaveOptions;
 import org.eclipse.lsp4j.ServerCapabilities;
 import org.eclipse.lsp4j.SetTraceParams;
@@ -57,6 +60,7 @@ import org.eclipse.lsp4j.SymbolInformation;
 import org.eclipse.lsp4j.SymbolKind;
 import org.eclipse.lsp4j.TextDocumentSyncKind;
 import org.eclipse.lsp4j.TextDocumentSyncOptions;
+import org.eclipse.lsp4j.WorkspaceClientCapabilities;
 import org.eclipse.lsp4j.jsonrpc.CompletableFutures;
 import org.eclipse.lsp4j.jsonrpc.ResponseErrorException;
 import org.eclipse.lsp4j.jsonrpc.messages.Either;
@@ -158,6 +162,18 @@ public class Kind2LanguageServer
    * cancelled, so there are about as many threads as documents being parsed.
    */
   private final ExecutorService parseExecutor;
+  /**
+   * The client's {@code kind2.parse_on_save} setting: whether documents are
+   * parsed only when saved. Read once the client is initialized and again on
+   * each configuration change it reports, so deciding whether to parse never
+   * waits for the client. False until the client first answers.
+   */
+  private volatile boolean parseOnSave;
+  /**
+   * Whether the client lets the server ask to be told of configuration
+   * changes, which clients such as VS Code only report to a server that asks.
+   */
+  private volatile boolean canWatchConfiguration;
 
   /** One version of an open document. */
   private static final class DocumentVersion {
@@ -189,6 +205,11 @@ public class Kind2LanguageServer
      * save's parse replaces it, and may read newer included files.
      */
     volatile boolean saveParseStarted;
+    /**
+     * Set, under {@code publishLock}, once a parse of this version has
+     * published its results, whose positions then match this version's text.
+     */
+    volatile boolean parsed;
     /**
      * The throttle timer that will parse this version, if any. Set and
      * cancelled in order on the thread that reads client messages.
@@ -501,10 +522,12 @@ public class Kind2LanguageServer
   }
 
   /**
-   * Completes once the latest version of a document has been parsed, so its
-   * parse results match the text the client has. Gives up after
+   * Completes once the latest version of a document has been parsed, or won't
+   * be: its parse was skipped (with {@code kind2.parse_on_save}, an edit is
+   * only parsed once saved) or failed. Gives up after
    * {@link #PARSE_WAIT_SECONDS} ({@link #SAFE_MODE_PARSE_WAIT_SECONDS} in safe
-   * mode), after which the results may be out of date.
+   * mode). So the parse results can still be an older version's, with
+   * positions in older text: see {@link #latestParseResults}.
    */
   private CompletableFuture<Void> whenParsed(String uri) {
     CompletableFuture<Void> parsed = latestVersionParsed(uri);
@@ -536,6 +559,18 @@ public class Kind2LanguageServer
                 : latestVersionParsed(uri));
   }
 
+  /**
+   * A document's parse results if they are its latest version's, so their
+   * positions match the text the client has; otherwise null, as for an edit
+   * not yet saved with {@code kind2.parse_on_save}.
+   */
+  private Result latestParseResults(String uri) {
+    synchronized (publishLock) {
+      DocumentVersion latest = documentVersions.get(uri);
+      return latest != null && latest.parsed ? parseResults.get(uri) : null;
+    }
+  }
+
   /** What led to a parse, which decides whether {@code kind2.parse_on_save} skips it. */
   private enum ParseTrigger {
     /** The document was opened: always parsed. */
@@ -565,11 +600,18 @@ public class Kind2LanguageServer
    */
   private void startParse(String uri, DocumentVersion version, String text,
       ParseTrigger trigger) {
-    if (trigger != ParseTrigger.SAVE) {
-      version.parseStarted = System.nanoTime();
-    }
     CompletableFuture<Void> done =
         trigger == ParseTrigger.SAVE ? version.saved : version.settled;
+    if (trigger != ParseTrigger.OPEN
+        && parseOnSave != (trigger == ParseTrigger.SAVE)) {
+      done.complete(null);
+      return;
+    }
+    if (trigger == ParseTrigger.SAVE) {
+      version.saveParseStarted = true;
+    } else {
+      version.parseStarted = System.nanoTime();
+    }
     // Beyond a newer version, a later parse of the same version, which may read
     // newer included files, replaces this one: a save's parse is out of date
     // once the version is saved again, an open or edit parse once a save's
@@ -578,18 +620,8 @@ public class Kind2LanguageServer
         ? () -> isLatestVersion(uri, version) && version.saved == done
         : () -> isLatestVersion(uri, version) && !version.saveParseStarted;
     try {
-      CompletableFuture.runAsync(() -> {
-        // Asking the client for its setting blocks, so do it here, on a parse
-        // thread, and never on the thread that reads client messages.
-        if (trigger != ParseTrigger.OPEN
-            && parseOnSave() != (trigger == ParseTrigger.SAVE)) {
-          return;
-        }
-        if (trigger == ParseTrigger.SAVE) {
-          version.saveParseStarted = true;
-        }
-        parse(uri, current, version.clientVersion, text);
-      }, parseExecutor)
+      CompletableFuture.runAsync(() -> parse(uri, version, current, text),
+          parseExecutor)
       .exceptionally(ex -> {
           client.showMessage(getFatalErrorMessage(ex));
           return null;
@@ -602,22 +634,22 @@ public class Kind2LanguageServer
   }
 
   /**
-   * Whether the client wants documents parsed only when they are saved
-   * ({@code kind2.parse_on_save}). False if the client does not say.
+   * Reads the client's {@code kind2.parse_on_save} setting into
+   * {@link #parseOnSave}, without waiting for the answer. False if the client
+   * doesn't say; unchanged if it can't answer.
    */
-  private boolean parseOnSave() {
-    try {
-      ConfigurationItem kind2Options = new ConfigurationItem();
-      kind2Options.setSection("kind2");
-      JsonObject configs = (JsonObject) client
-          .configuration(new ConfigurationParams(Arrays.asList(kind2Options)))
-          .get().get(0);
-      JsonElement value = configs.get("parse_on_save");
-      return value != null && !value.isJsonNull() && value.getAsBoolean();
-    } catch (InterruptedException | ExecutionException | RuntimeException e) {
-      // RuntimeException covers a missing or malformed kind2 section.
-      return false;
-    }
+  private void readSettings() {
+    ConfigurationItem kind2Options = new ConfigurationItem();
+    kind2Options.setSection("kind2");
+    client.configuration(new ConfigurationParams(Arrays.asList(kind2Options)))
+        .thenAccept(configs -> {
+          JsonElement value = ((JsonObject) configs.get(0)).get("parse_on_save");
+          parseOnSave = value != null && !value.isJsonNull() && value.getAsBoolean();
+        })
+        .exceptionally(ex -> {
+          // A missing or malformed kind2 section, or a client that can't answer.
+          return null;
+        });
   }
 
   /**
@@ -663,14 +695,15 @@ public class Kind2LanguageServer
    * {@link #publishLock}, so the client hears of parses in publish order.
    *
    * @param uri the uri of the lustre file to parse.
+   * @param version the version of the document that {@code text} belongs to.
    * @param current whether the run is still up to date: false once the
    *        document has a newer version, or a later parse of the same version
    *        replaces it (see {@code startParse}).
-   * @param clientVersion the client's number for the version parsed, or null.
    * @param text the text of the document to parse.
    */
-  void parse(String uri, BooleanSupplier current, Integer clientVersion,
+  void parse(String uri, DocumentVersion version, BooleanSupplier current,
       String text) {
+    Integer clientVersion = version.clientVersion;
     if (!current.getAsBoolean()) {
       return;
     }
@@ -736,6 +769,7 @@ public class Kind2LanguageServer
         return;
       }
       parseResults.put(uri, result);
+      version.parsed = true;
       client.publishDiagnostics(new PublishDiagnosticsParams(uri, diagnostics));
       client.updateComponents(uri, clientVersion);
     }
@@ -752,6 +786,12 @@ public class Kind2LanguageServer
       rejected.completeExceptionally(new ResponseErrorException(versionError));
       return rejected;
     }
+    WorkspaceClientCapabilities workspace = params.getCapabilities() == null
+        ? null : params.getCapabilities().getWorkspace();
+    DidChangeConfigurationCapabilities configuration = workspace == null
+        ? null : workspace.getDidChangeConfiguration();
+    canWatchConfiguration = configuration != null
+        && Boolean.TRUE.equals(configuration.getDynamicRegistration());
     return CompletableFuture.supplyAsync(() -> {
       client.logMessage(
           new MessageParams(MessageType.Info, "Initializing server..."));
@@ -825,6 +865,15 @@ public class Kind2LanguageServer
   public void initialized(InitializedParams params) {
     client
         .logMessage(new MessageParams(MessageType.Info, "Server initialized."));
+    if (canWatchConfiguration) {
+      // Be told when the kind2 settings change, to read them again.
+      JsonObject options = new JsonObject();
+      options.addProperty("section", "kind2");
+      client.registerCapability(new RegistrationParams(Arrays.asList(
+          new Registration("kind2-configuration",
+              "workspace/didChangeConfiguration", options))));
+    }
+    readSettings();
   }
 
 
@@ -1848,15 +1897,16 @@ private MCSCategory stringToMCSCategory(String cat){
         }
         String text = openDocuments.get(uri);
         DocumentVersion version = documentVersions.get(uri);
-        if (text == null || version == null) {
+        // Without parse on save, saving parses nothing, so nothing waits for it.
+        if (text == null || version == null || !parseOnSave) {
           return;
         }
         // Saving doesn't change the text, so parse the latest version rather
-        // than making a new one: a new version would cancel the pending parse
-        // of an edit, which parse on save would then never redo. An edit made
-        // after the save still makes this parse out of date.
-        // Requests wait for this parse too: with parse on save, the version's
-        // skipped edit parse has already settled it.
+        // than making a new one, which would also drop the diagnostics of
+        // checks still running on it. An edit made after the save still makes
+        // this parse out of date.
+        // Requests wait for this parse too: the version's skipped edit parse
+        // has already settled it.
         version.saved = new CompletableFuture<>();
         startParse(uri, version, text, ParseTrigger.SAVE);
       }
@@ -1866,6 +1916,11 @@ private MCSCategory stringToMCSCategory(String cat){
           DocumentSymbolParams params) {
         String uri = normalizeUri(params.getTextDocument().getUri());
         // Wait for the latest parse, so the ranges match the client's text.
+        // They can still be from an older version, as for an edit not yet
+        // saved with parse on save, but are served anyway: VS Code asks for
+        // symbols only after an edit, never after a save, so with parse on
+        // save an empty answer would leave the outline empty until the
+        // document is reopened.
         return whenParsed(uri).thenApplyAsync(ignored -> {
           List<Either<SymbolInformation, DocumentSymbol>> symbols = new ArrayList<>();
           if (parseResults.containsKey(uri)) {
@@ -1928,8 +1983,15 @@ private MCSCategory stringToMCSCategory(String cat){
           DefinitionParams params) {
         String uri = normalizeUri(params.getTextDocument().getUri());
         // Wait for the latest parse, so the name read from the current text
-        // and the positions from the parse agree.
+        // and the positions from the parse agree. Results of an older version
+        // (an edit not yet saved with parse on save, or a parse that took too
+        // long) would give positions in older text, so then find nothing.
         return whenParsed(uri).thenApplyAsync(ignored -> {
+          List<Location> decs = new ArrayList<>();
+          Result results = latestParseResults(uri);
+          if (results == null) {
+            return Either.forLeft(decs);
+          }
           String name;
           try {
             name = getSymbolName(getText(uri), params.getPosition());
@@ -1937,20 +1999,17 @@ private MCSCategory stringToMCSCategory(String cat){
             throw new ResponseErrorException(new ResponseError(
                 ResponseErrorCode.ParseError, e.getMessage(), e));
           }
-          List<Location> decs = new ArrayList<>();
-          if (parseResults.containsKey(uri)) {
-            for (AstInfo info : parseResults.get(uri).getAstInfos()) {
-              if (info.getName().equals(name)) {
-                Position startPos = new Position(
-                    Integer.parseInt(info.getStartLine()) - 1,
-                    Integer.parseInt(info.getStartColumn()) - 1);
-                Position endPos = new Position(
-                    Integer.parseInt(info.getEndLine()) - 1,
-                    Integer.parseInt(info.getEndColumn()) - 1);
-                String decUri = info.getFile() == null ? uri : info.getFile();
-                Range decRange = new Range(startPos, endPos);
-                decs.add(new Location(decUri, decRange));
-              }
+          for (AstInfo info : results.getAstInfos()) {
+            if (info.getName().equals(name)) {
+              Position startPos = new Position(
+                  Integer.parseInt(info.getStartLine()) - 1,
+                  Integer.parseInt(info.getStartColumn()) - 1);
+              Position endPos = new Position(
+                  Integer.parseInt(info.getEndLine()) - 1,
+                  Integer.parseInt(info.getEndColumn()) - 1);
+              String decUri = info.getFile() == null ? uri : info.getFile();
+              Range decRange = new Range(startPos, endPos);
+              decs.add(new Location(decUri, decRange));
             }
           }
           return Either.forLeft(decs);
@@ -1964,6 +2023,9 @@ private MCSCategory stringToMCSCategory(String cat){
     return new WorkspaceService() {
       @Override
       public void didChangeConfiguration(DidChangeConfigurationParams params) {
+        // Read the settings back rather than from params, which VS Code may
+        // send without them.
+        readSettings();
       }
 
       @Override
