@@ -106,7 +106,8 @@ public class Kind2LanguageServer
 
   // The version of the protocol between the Kind 2 extension and this server. See "Protocol
   // versions" in the README before changing either value.
-  static final int PROTOCOL_VERSION = 1;
+  // 2: the kind2.parse_on_save setting, and the version in kind2/updateComponents.
+  static final int PROTOCOL_VERSION = 2;
   // The oldest protocol version this server still supports.
   static final int MIN_PROTOCOL_VERSION = 1;
   // Clients from before the version check send no version, and use protocol version 1.
@@ -160,6 +161,17 @@ public class Kind2LanguageServer
 
   /** One version of an open document. */
   private static final class DocumentVersion {
+    /**
+     * The client's number for this version (from didOpen or didChange), sent
+     * back with {@code kind2/updateComponents} so the client can tell whether
+     * the components match its text. Null if the client sent none.
+     */
+    final Integer clientVersion;
+
+    DocumentVersion(Integer clientVersion) {
+      this.clientVersion = clientVersion;
+    }
+
     /**
      * Completes once this version has been parsed, or once it never will be
      * (a newer version, a close, or shutdown).
@@ -434,10 +446,11 @@ public class Kind2LanguageServer
    * Gives a document a new version, which makes any parse of an older version
    * out of date, and cancels its pending parse, if any.
    *
+   * @param clientVersion the client's number for the new version, or null
    * @return the new version
    */
-  private DocumentVersion newDocumentVersion(String uri) {
-    DocumentVersion version = new DocumentVersion();
+  private DocumentVersion newDocumentVersion(String uri, Integer clientVersion) {
+    DocumentVersion version = new DocumentVersion(clientVersion);
     DocumentVersion previous = documentVersions.put(uri, version);
     if (previous != null) {
       previous.cancelPendingParse();
@@ -507,11 +520,12 @@ public class Kind2LanguageServer
     if (latest == null) {
       return CompletableFuture.completedFuture(null);
     }
+    CompletableFuture<Void> saved = latest.saved;
     // Wait for the version's open or edit parse and for its latest save's
-    // parse. If a newer version took over meanwhile, wait for that one instead.
-    return CompletableFuture.allOf(latest.settled, latest.saved)
+    // parse. If a newer version or save took over meanwhile, wait for that.
+    return CompletableFuture.allOf(latest.settled, saved)
         .thenCompose(ignored ->
-            documentVersions.get(uri) == latest
+            documentVersions.get(uri) == latest && latest.saved == saved
                 ? CompletableFuture.completedFuture(null)
                 : latestVersionParsed(uri));
   }
@@ -550,6 +564,11 @@ public class Kind2LanguageServer
     }
     CompletableFuture<Void> done =
         trigger == ParseTrigger.SAVE ? version.saved : version.settled;
+    // A save's parse is also out of date once the version is saved again: the
+    // newer save's parse, which may read newer included files, replaces it.
+    BooleanSupplier current = trigger == ParseTrigger.SAVE
+        ? () -> isLatestVersion(uri, version) && version.saved == done
+        : () -> isLatestVersion(uri, version);
     try {
       CompletableFuture.runAsync(() -> {
         // Asking the client for its setting blocks, so do it here, on a parse
@@ -558,8 +577,8 @@ public class Kind2LanguageServer
             && parseOnSave() != (trigger == ParseTrigger.SAVE)) {
           return;
         }
-        if (parse(uri, version, text)) {
-          client.updateComponents(uri);
+        if (parse(uri, current, text)) {
+          client.updateComponents(uri, version.clientVersion);
         }
       }, parseExecutor)
       .exceptionally(ex -> {
@@ -629,23 +648,24 @@ public class Kind2LanguageServer
   /**
    * Call Kind 2 to parse a lustre file and check for syntax errors.
    *
-   * The run is cancelled as soon as a newer version of the document arrives,
-   * and its results are then dropped.
+   * The run is cancelled as soon as it is out of date, and its results are
+   * then dropped.
    *
    * @param uri the uri of the lustre file to parse.
-   * @param version the version of the document that {@code text} belongs to.
-   * @param text the text of the document at that version.
+   * @param current whether the run is still up to date: false once the
+   *        document has a newer version (or, for a save's parse, a newer save).
+   * @param text the text of the document to parse.
    * @return true if the client should update its components: the results were
    *         published or cleared, or there is no usable Kind 2 to parse with.
    *         False if the parse was out of date.
    */
-  boolean parse(String uri, DocumentVersion version, String text) {
-    if (!isLatestVersion(uri, version)) {
+  boolean parse(String uri, BooleanSupplier current, String text) {
+    if (!current.getAsBoolean()) {
       return false;
     }
     client.logMessage(new MessageParams(MessageType.Info, "parsing..."));
 
-    IProgressMonitor monitor = monitorFrom(() -> !isLatestVersion(uri, version));
+    IProgressMonitor monitor = monitorFrom(() -> !current.getAsBoolean());
     Result result = new Result();
 
     // ignore exceptions from syntax errors
@@ -656,7 +676,7 @@ public class Kind2LanguageServer
         // fails, drop the older version's results, which no longer match the
         // text, and still have the client update its components.
         synchronized (publishLock) {
-          if (!isLatestVersion(uri, version)) {
+          if (!current.getAsBoolean()) {
             return false;
           }
           parseResults.remove(uri);
@@ -673,7 +693,7 @@ public class Kind2LanguageServer
       // Any failure (Kind2Exception and IllegalArgumentException included, as
       // well as unexpected ones) is only reported for the latest version.
       synchronized (publishLock) {
-        if (!isLatestVersion(uri, version)) {
+        if (!current.getAsBoolean()) {
           return false;
         }
         // The results of an older version no longer match the text, so don't
@@ -697,9 +717,9 @@ public class Kind2LanguageServer
 
     synchronized (publishLock) {
       // A cancelled run returns normally with partial results, so check again.
-      if (!isLatestVersion(uri, version)) {
+      if (!current.getAsBoolean()) {
         client.logMessage(new MessageParams(MessageType.Info,
-            "parsing cancelled: the document has changed."));
+            "parsing cancelled: a newer parse replaces it."));
         return false;
       }
       parseResults.put(uri, result);
@@ -1770,7 +1790,7 @@ private MCSCategory stringToMCSCategory(String cat){
         String text = params.getTextDocument().getText();
         openDocuments.put(uri, text);
         analysisResults.put(uri, new ConcurrentHashMap<>());
-        startParse(uri, newDocumentVersion(uri), text);
+        startParse(uri, newDocumentVersion(uri, params.getTextDocument().getVersion()), text);
       }
 
       @Override
@@ -1787,7 +1807,8 @@ private MCSCategory stringToMCSCategory(String cat){
         // Check before the new version cancels the older one's pending parse.
         DocumentVersion previous = documentVersions.get(uri);
         boolean wait = previous != null && previous.parsePendingOrRecent();
-        DocumentVersion version = newDocumentVersion(uri);
+        DocumentVersion version =
+            newDocumentVersion(uri, params.getTextDocument().getVersion());
         if (wait) {
           scheduleParse(uri, version, text);
         } else {
@@ -1802,7 +1823,7 @@ private MCSCategory stringToMCSCategory(String cat){
         closeDocument(uri);
         openDocuments.remove(uri);
         analysisResults.remove(uri);
-        client.updateComponents(uri);
+        client.updateComponents(uri, null);
       }
 
       @Override
