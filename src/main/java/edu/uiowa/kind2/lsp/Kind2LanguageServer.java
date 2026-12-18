@@ -184,6 +184,12 @@ public class Kind2LanguageServer
      */
     volatile CompletableFuture<Void> saved = CompletableFuture.completedFuture(null);
     /**
+     * Set once a save's parse of this version starts (not when a save is
+     * skipped). It makes the version's open or edit parse out of date: the
+     * save's parse replaces it, and may read newer included files.
+     */
+    volatile boolean saveParseStarted;
+    /**
      * The throttle timer that will parse this version, if any. Set and
      * cancelled in order on the thread that reads client messages.
      */
@@ -564,11 +570,13 @@ public class Kind2LanguageServer
     }
     CompletableFuture<Void> done =
         trigger == ParseTrigger.SAVE ? version.saved : version.settled;
-    // A save's parse is also out of date once the version is saved again: the
-    // newer save's parse, which may read newer included files, replaces it.
+    // Beyond a newer version, a later parse of the same version, which may read
+    // newer included files, replaces this one: a save's parse is out of date
+    // once the version is saved again, an open or edit parse once a save's
+    // parse starts.
     BooleanSupplier current = trigger == ParseTrigger.SAVE
         ? () -> isLatestVersion(uri, version) && version.saved == done
-        : () -> isLatestVersion(uri, version);
+        : () -> isLatestVersion(uri, version) && !version.saveParseStarted;
     try {
       CompletableFuture.runAsync(() -> {
         // Asking the client for its setting blocks, so do it here, on a parse
@@ -577,9 +585,10 @@ public class Kind2LanguageServer
             && parseOnSave() != (trigger == ParseTrigger.SAVE)) {
           return;
         }
-        if (parse(uri, current, text)) {
-          client.updateComponents(uri, version.clientVersion);
+        if (trigger == ParseTrigger.SAVE) {
+          version.saveParseStarted = true;
         }
+        parse(uri, current, version.clientVersion, text);
       }, parseExecutor)
       .exceptionally(ex -> {
           client.showMessage(getFatalErrorMessage(ex));
@@ -649,19 +658,21 @@ public class Kind2LanguageServer
    * Call Kind 2 to parse a lustre file and check for syntax errors.
    *
    * The run is cancelled as soon as it is out of date, and its results are
-   * then dropped.
+   * then dropped. Otherwise its results (or their removal, if it fails) are
+   * published and the client is told to update its components, both under
+   * {@link #publishLock}, so the client hears of parses in publish order.
    *
    * @param uri the uri of the lustre file to parse.
    * @param current whether the run is still up to date: false once the
-   *        document has a newer version (or, for a save's parse, a newer save).
+   *        document has a newer version, or a later parse of the same version
+   *        replaces it (see {@code startParse}).
+   * @param clientVersion the client's number for the version parsed, or null.
    * @param text the text of the document to parse.
-   * @return true if the client should update its components: the results were
-   *         published or cleared, or there is no usable Kind 2 to parse with.
-   *         False if the parse was out of date.
    */
-  boolean parse(String uri, BooleanSupplier current, String text) {
+  void parse(String uri, BooleanSupplier current, Integer clientVersion,
+      String text) {
     if (!current.getAsBoolean()) {
-      return false;
+      return;
     }
     client.logMessage(new MessageParams(MessageType.Info, "parsing..."));
 
@@ -677,12 +688,13 @@ public class Kind2LanguageServer
         // text, and still have the client update its components.
         synchronized (publishLock) {
           if (!current.getAsBoolean()) {
-            return false;
+            return;
           }
           parseResults.remove(uri);
           client.publishDiagnostics(new PublishDiagnosticsParams(uri, new ArrayList<>()));
+          client.updateComponents(uri, clientVersion);
         }
-        return true;
+        return;
       }
       configureIncludeContext(api, uri);
       api.setOnlyParse(true);
@@ -694,16 +706,17 @@ public class Kind2LanguageServer
       // well as unexpected ones) is only reported for the latest version.
       synchronized (publishLock) {
         if (!current.getAsBoolean()) {
-          return false;
+          return;
         }
         // The results of an older version no longer match the text, so don't
         // keep serving them (or their diagnostics) after this parse failed.
         parseResults.remove(uri);
         client.publishDiagnostics(new PublishDiagnosticsParams(uri, new ArrayList<>()));
+        // The client still shows the old components, so have it update them.
+        client.updateComponents(uri, clientVersion);
       }
       client.showMessage(getFatalErrorMessage(e));
-      // The client still shows the old components, so have it update them.
-      return true;
+      return;
     }
 
     List<Diagnostic> diagnostics = new ArrayList<>();
@@ -720,13 +733,13 @@ public class Kind2LanguageServer
       if (!current.getAsBoolean()) {
         client.logMessage(new MessageParams(MessageType.Info,
             "parsing cancelled: a newer parse replaces it."));
-        return false;
+        return;
       }
       parseResults.put(uri, result);
       client.publishDiagnostics(new PublishDiagnosticsParams(uri, diagnostics));
+      client.updateComponents(uri, clientVersion);
     }
     client.logMessage(new MessageParams(MessageType.Info, "parsing done."));
-    return true;
   }
 
   @Override
